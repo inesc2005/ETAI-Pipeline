@@ -8,7 +8,8 @@ Run with:
 This orchestrates the full pipeline:
     load config -> load data -> clean -> drop duplicate rows -> add engineered features -> add missingness flags
     -> split features/target -> set the final test set aside (locked)
-    -> stratified k-fold cross-validation of preprocessing + feature selection (if enabled) + model on the development set,
+    -> stratified k-fold cross-validation of preprocessing + anomaly score (week 11, if enabled)
+       + feature selection (if enabled) + model on the development set,
        on several metrics, plus the no-model floor (a dummy) on the same folds
     -> [if tuning.enabled: nested CV of the tuning procedure, then tuning on all development rows]
     -> out-of-fold confusion matrix, classification report + fairness check
@@ -100,15 +101,19 @@ def main(config_path: str = "config.yaml"):
     selection_config = config.get("feature_selection") or {}
     selection_enabled = selection_config.get("enabled", False)
     imputer = config["preprocessing"].get("numeric_impute_strategy", "median")   # week 10
+    # week 11: an anomaly score as one more feature (a learned step too), switched on in config.yaml
+    anomaly_config = config.get("anomaly") or {}
+    anomaly_method = anomaly_config.get("method", "none")
     print(f"Model: {model_type}   |   selection metric: {selection_metric}   |   {cv_config['n_splits']}-fold CV   |   "
           f"feature selection: {'min_votes ' + str(selection_config.get('min_votes', 2)) if selection_enabled else 'off'}   |   "
-          f"numeric imputer: {imputer}")
+          f"numeric imputer: {imputer}   |   anomaly score: {anomaly_method}")
     print(f"Data:  {len(X_dev)} development rows   |   {len(X_test)} test rows locked away (not used)")
 
     # preprocessing lives inside the pipeline, so CV re-fits it on the training part of every fold
     # the cache folder stores the fitted prep and select steps, so tuning doesn't refit them in every trial
     cache_dir = tempfile.mkdtemp(prefix="pipeline_cache_")   # a new folder for every run, deleted at the end
-    pipeline = build_pipeline(config["preprocessing"], config["model"], selection_config, memory=cache_dir)
+    pipeline = build_pipeline(config["preprocessing"], config["model"], selection_config, memory=cache_dir,
+                              anomaly_config=anomaly_config)
 
     # the no-model floor: a dummy on the same folds -- what any real model has to beat
     floor_pipeline = build_pipeline(config["preprocessing"], {"type": "dummy"})
@@ -181,6 +186,8 @@ def main(config_path: str = "config.yaml"):
     footer += f"\nLocked test set: {len(X_test)} rows set aside, not evaluated."
     if selection_enabled:
         all_features = pipeline.named_steps["prep"].get_feature_names_out()
+        if "anomaly" in pipeline.named_steps:   # week 11: the anomaly step adds one column, `anomaly_score`
+            all_features = pipeline.named_steps["anomaly"].get_feature_names_out(all_features)
         kept = pipeline.named_steps["select"].get_feature_names_out(all_features)
         footer += f"\nFeatures kept: {len(kept)} of {len(all_features)}: {', '.join(kept)}"
 
@@ -195,13 +202,13 @@ def main(config_path: str = "config.yaml"):
     # week 9: predict new, unlabelled rows with the refit pipeline (only if the config has `predict`)
     predict_config = config.get("predict")
     if predict_config:
-        footer += "\n" + predict_new_rows(pipeline, config, predict_config)
+        footer += "\n" + predict_new_rows(pipeline, config, predict_config, engineered)
     report += "\n" + footer + "\n"
 
     # week 7: the scoreboard: one row per run, with the score on each fold, so any two runs on the same data and folds can be compared with corrected_paired_test()
     row = {"run": run, "data": config["data"]["path"], "model": model_type, "tuned": tuning_enabled,
            "encoder": config["preprocessing"]["encoder"], "scaler": config["preprocessing"]["scaler"],
-           "imputer": imputer,
+           "imputer": imputer, "anomaly": anomaly_method,
            "feature_selection": f"min_votes {pipeline.named_steps['select'].min_votes}" if selection_enabled else "off",
            "params": str(config["model"].get("params")),
            "tuned_params": str(study.best_params) if tuning_enabled else "",
@@ -211,11 +218,13 @@ def main(config_path: str = "config.yaml"):
     runs = save_scores(output.get("scoreboard", "results/runs.csv"), row)
     same = runs[(runs["data"] == row["data"]) & (runs["metric"] == selection_metric)]   # only comparable runs
     # runs saved before week 8 have no feature_selection value: they ran without selection;
-    # runs saved before week 10 have no imputer value: they all used the median
+    # runs saved before week 10 have no imputer value: they all used the median;
+    # runs saved before week 11 have no anomaly value: they ran without an anomaly score
     board = (same.assign(feature_selection=same["feature_selection"].fillna("off"),
-                         imputer=same["imputer"].fillna("median"))
+                         imputer=same["imputer"].fillna("median"),
+                         anomaly=same["anomaly"].fillna("none"))
              .sort_values("mean", ascending=False)
-             [["run", "model", "tuned", "imputer", "feature_selection", "mean", "std", "untuned", "floor"]]
+             [["run", "model", "tuned", "imputer", "anomaly", "feature_selection", "mean", "std", "untuned", "floor"]]
              .rename(columns={"mean": selection_metric})
              .to_string(index=False, float_format=lambda v: f"{v:.3f}"))
     print(f"\nScoreboard (runs on the same data and metric, best first)\n{board}")

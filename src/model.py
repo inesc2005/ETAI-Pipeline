@@ -1,6 +1,6 @@
 """
 Model construction: the model alone (`build_model`), the feature-selection step (`VoteSelector`)
-and preprocessing + selection + model as one estimator (`build_pipeline`).
+and preprocessing + anomaly score (week 11) + selection + model as one estimator (`build_pipeline`).
 """
 import numpy as np
 from sklearn.base import BaseEstimator
@@ -17,7 +17,7 @@ from sklearn.random_projection import SparseRandomProjection
 from sklearn.tree import DecisionTreeClassifier
 from xgboost import XGBClassifier
 
-from src.preprocessing import build_column_transformer
+from src.preprocessing import AnomalyScore, build_column_transformer
 
 
 #  unlike the other models, these two need a function, because config.yaml only holds numbers and text:
@@ -98,17 +98,23 @@ class VoteSelector(SelectorMixin, BaseEstimator):
 
 
 def build_pipeline(preprocessing_config: dict, model_config: dict, selection_config: dict = None,
-                   memory=None) -> Pipeline:
+                   memory=None, anomaly_config: dict = None) -> Pipeline:
     """
     Builds one Pipeline, not fitted yet, with these steps, in this order:
         the preprocessing ("prep": imputation, encoding and scaling, from `preprocessing_config`)
+        the anomaly score ("anomaly", week 11, only if `anomaly_config["method"]` is not "none")
         the feature selection ("select", only if `selection_config["enabled"]`)
         the model ("model", from `model_config`).
-    `memory` (a folder) stores the fitted "prep" and "select" steps: a fit on the same rows with the
-    same settings is reused, so tuning the model doesn't refit them in every trial.
+    The anomaly score comes before the selection, so the selection can keep it or drop it.
+    `memory` (a folder) stores the fitted "prep", "anomaly" and "select" steps: a fit on the same
+    rows with the same settings is reused, so tuning the model doesn't refit them in every trial.
     """
     steps = [("prep", build_column_transformer(preprocessing_config))]   # step 1: prepares the data
-    if selection_config and selection_config.get("enabled", False):      # step 2 (optional): keeps some features
+    if anomaly_config and anomaly_config.get("method", "none") != "none":  # step 2 (optional): how unusual
+        steps.append(("anomaly", AnomalyScore(method=anomaly_config["method"],
+                                              n_neighbors=anomaly_config.get("n_neighbors", 20),
+                                              random_state=anomaly_config.get("random_state"))))
+    if selection_config and selection_config.get("enabled", False):      # step 3 (optional): keeps some features
         steps.append(("select", VoteSelector(min_votes=selection_config.get("min_votes", 2),
                                              random_state=selection_config.get("random_state"))))
     steps.append(("model", build_model(model_config)))                   # last step: learns from them

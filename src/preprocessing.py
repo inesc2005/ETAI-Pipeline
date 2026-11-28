@@ -20,14 +20,19 @@ One thing that was NOT naive from week 2, kept as-is: `sensitive_attr`
 alongside the data so it's still available afterwards -- not to train on,
 but to check whether the model treats different groups differently. See
 src/evaluate.py:fairness_report.
+
+Week 11: `AnomalyScore` is a learned step that goes right after the ColumnTransformer
+inside the Pipeline: it appends how unusual each row is as one more column.
 """
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import IsolationForest, RandomForestRegressor
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401  (makes IterativeImputer importable)
 from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
 from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.neighbors import LocalOutlierFactor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import (
     MinMaxScaler, OneHotEncoder, OrdinalEncoder, RobustScaler, StandardScaler, TargetEncoder,
@@ -272,3 +277,57 @@ def build_column_transformer(preprocessing_config: dict) -> ColumnTransformer:
         ("categorical", categorical_pipeline, categorical_features),
         ("indicators", "passthrough", indicator_columns),
     ])
+
+
+# Week 11: how unusual is each person? A learned step (like VoteSelector), so it lives inside the
+# Pipeline: the detector is fitted on the training rows of each fold and then scores any rows
+# (validation rows, new people). It never sees the target. It doesn't delete anyone: unusual
+# people are real people, and a deployed model has to answer for them too.
+class AnomalyScore(TransformerMixin, BaseEstimator):
+    """
+    Appends one column, `anomaly_score`, to the preprocessed features: how unusual each row is
+    compared with the training rows (higher = more unusual).
+      - method="isolation_forest": the theory's s(x), about 0.5 for ordinary rows and close to 1
+        for anomalies. Each split looks at one column, so no scaling is needed.
+      - method="lof": the Local Outlier Factor, about 1 for ordinary rows and well above 1 for
+        anomalies. It measures distances, so it runs after scaling, and `n_neighbors` must be
+        larger than the largest group of identical rows (COMPAS has groups of 14), otherwise
+        the score explodes. `novelty=True`, so it can also score new rows.
+    """
+
+    def __init__(self, method: str = "isolation_forest", n_neighbors: int = 20, random_state=None):
+        self.method = method
+        self.n_neighbors = n_neighbors
+        self.random_state = random_state
+
+    def fit(self, X, y=None):
+        if self.method == "isolation_forest":
+            self.detector_ = IsolationForest(random_state=self.random_state)
+        elif self.method == "lof":
+            self.detector_ = LocalOutlierFactor(n_neighbors=self.n_neighbors, novelty=True)
+        else:
+            raise ValueError(f"Unknown anomaly method: {self.method}. Options: isolation_forest, lof")
+        self.detector_.fit(X)
+        self.n_features_in_ = np.asarray(X).shape[1]
+        return self
+
+    def fit_transform(self, X, y=None):
+        """
+        What the Pipeline calls on the training rows: fits, then scores them. For LOF, the
+        training rows get their proper LOF (`negative_outlier_factor_`): `score_samples` would
+        count each training row as its own neighbour.
+        """
+        self.fit(X)
+        if self.method == "lof":
+            return np.column_stack([X, -self.detector_.negative_outlier_factor_])
+        return self.transform(X)
+
+    def transform(self, X):
+        # scikit-learn returns MINUS the score (lower = more unusual): the minus sign turns it round
+        return np.column_stack([X, -self.detector_.score_samples(X)])
+
+    def get_feature_names_out(self, input_features=None):
+        """The input names plus `anomaly_score`, so the names of the kept features still work."""
+        if input_features is None:
+            input_features = [f"x{i}" for i in range(self.n_features_in_)]
+        return np.append(np.asarray(input_features, dtype=object), "anomaly_score")

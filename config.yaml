@@ -45,6 +45,13 @@ model:
   # hist_gradient_boosting: {random_state: 42, class_weight: balanced}
   # gradient_boosting:      {random_state: 42}
 
+# week 11: learned step right after preprocessing: adds an `anomaly_score` column (higher = more
+# unusual than the training rows), from a detector fitted on the training rows of each fold only
+anomaly:
+  method: "none"                # none | isolation_forest | lof
+  n_neighbors: 20               # lof: larger than the largest group of identical rows (14 in COMPAS)
+  random_state: 42              # isolation_forest
+
 # learned step between preprocessing and the model: keeps the features chosen by at least
 # min_votes of three models (random forest, gradient boosting, L1 logistic regression)
 feature_selection:

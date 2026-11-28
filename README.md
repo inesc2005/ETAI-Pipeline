@@ -1,6 +1,66 @@
 **Name: Inês Calado**  
 **Student Number: 20260537**
 
+## Week 11 -- Outliers and anomaly scores
+
+### My guess (written before running anything)
+
+I don't think the anomaly score will help much: maybe a small change, within noise. The score is computed only from the features the model already has, and XGBoost can already find unusual combinations of age and priors on its own.
+
+Are the people who reoffend the outliers? Partly. The most unusual people should be those with long records (many priors, juvenile charges), and many priors is the strongest sign of reoffending, so I expect the top 5% by Isolation Forest score to reoffend more often than everyone else. For LOF I expect a weaker link, because it looks for people in a sparse spot compared with their neighbours, not for people with long records.
+
+### What I added
+
+`AnomalyScore` (in `src/preprocessing.py`) is a new step of the Pipeline, right after the preprocessing and before feature selection, so the selection can keep it or drop it. It is fitted on the training rows of each fold, never sees the target, and adds one column, `anomaly_score`: how unusual each person is compared with the training rows. Nobody is deleted: unusual people are real people, and a deployed model has to answer for them too. It is switched on with the new `anomaly` section of `config.yaml`:
+
+| `anomaly.method` | Score | Notes |
+|---|---|---|
+| `none` (default) | -- | no extra column |
+| `isolation_forest` | about 0.5 for ordinary people, close to 1 for anomalies | each split looks at one column, so no scaling needed |
+| `lof` | about 1 for ordinary people, well above 1 for anomalies | uses distances, so it runs after scaling; `n_neighbors` (20) must be larger than the largest group of identical people (14 in COMPAS) |
+
+The method is printed, saved on the scoreboard (`anomaly` column) and in the report header. `predict.py` doesn't change, because the saved Pipeline already contains the fitted detector: with each of the three models it returns 20 rows for `data/compas_new_people.csv`.
+
+### Are the most unusual people the ones who reoffend?
+
+Each detector scored the 5,771 development rows after the preprocessing; I compared the 5% with the highest score with everyone else. Source: `results/anomaly_check.txt` (`python -m experiments.anomaly_check`).
+
+| Group | People | Reoffended |
+|---|---|---|
+| Everyone | 5,771 | 45.1% |
+| Top 5% by Isolation Forest | 289 | 59.5% (everyone else: 44.3%) |
+| Top 5% by LOF | 292 | 47.3% (everyone else: 45.0%) |
+
+| Median | Everyone | Top 5% Isolation Forest | Top 5% LOF |
+|---|---|---|---|
+| `age` | 31 | 27 | 25 |
+| `priors_count` | 2 | 6 | 1 |
+
+| The two detectors | |
+|---|---|
+| People in both top 5% | 34 |
+| Rank correlation of the two scores (Spearman) | 0.30 |
+
+### Did the score help?
+
+`python main.py` three times, changing only `anomaly.method`: XGBoost with the hyperparameters in `config.yaml`, tuning off, feature selection on, the same 5 folds. Each run is compared with `none` with `corrected_paired_test()`. Source: `results/runs.csv` and `results/anomaly_check.txt`.
+
+| `anomaly.method` | ROC-AUC (mean ± std) | Difference against `none` | Folds won | p-value | `anomaly_score` kept by the selection |
+|---|---|---|---|---|---|
+| none (kept) | 0.7201 ± 0.0127 | -- | -- | -- | -- |
+| isolation_forest | 0.7150 ± 0.0092 | -0.0050 | 0/5 | 0.18 | in 5 of 5 folds |
+| lof | 0.7167 ± 0.0132 | -0.0033 | 1/5 | 0.12 | in 5 of 5 folds |
+
+### Was my guess right?
+
+**Did it help?** No, as I guessed, but it was a little worse rather than the same: lower in all 5 folds with Isolation Forest and in 4 of 5 with LOF. The p-values (0.18 and 0.12) are above 0.05, so the drop could still be noise, but there is no sign of a gain, so `anomaly.method` stays `none`.
+
+**Are the people who reoffend the outliers?** Half right. The top 5% by Isolation Forest reoffend much more often (59.5% against 44.3%), and they are the people with long records (median of 6 priors against 2). LOF finds other people (only 34 in both top 5%): younger, with fewer priors, and they reoffend about as often as everyone else (47.3% against 45.0%).
+
+**Why didn't it help?** The score is computed only from the features the model already has. The Isolation Forest outliers are mostly people with many priors, and `priors_count` is already one of the two features the selection keeps. So the score repeats information the model has, in a noisier form; the selection kept it in every fold, which is likely why the score went down a little instead of staying the same.
+
+---
+
 ## Week 10 -- Missing values and predicting new people
 
 ### The imputer as a setting
@@ -529,7 +589,8 @@ go on.
 │   ├── improve_pipeline.py   # week 4: one change at a time, compared with the same CV folds
 │   ├── final_test.py         # week 4: one-off assessment on the locked test set
 │   ├── leakage_check.py      # week 9: ROC-AUC of each feature alone, to check that no column gives the answer away
-│   └── imputer_comparison.py # week 10: the numeric imputers compared on the same folds, with the corrected test
+│   ├── imputer_comparison.py # week 10: the numeric imputers compared on the same folds, with the corrected test
+│   └── anomaly_check.py      # week 11: do the most unusual people reoffend? and the anomaly runs compared
 ├── results/                # created automatically -- one report per run + runs.csv, the scoreboard of all runs (not tracked in git)
 └── data/
     ├── compas_two_year_recidivism.csv
@@ -552,6 +613,7 @@ This table is updated after each practical class, so you can always see what cha
 | 8 | XGBoost + feature selection | `xgboost` in `_MODELS`, now the model `main.py` runs, with its search space in `config.yaml` (`xgboost` in `requirements.txt`); new `VoteSelector` in `src/model.py`: three models vote for the features to keep; `build_pipeline()` adds it as a `"select"` step, so it is refitted inside every fold, and takes a cache folder so tuning does not refit it in every trial; new `feature_selection` section in `config.yaml`, with `select__min_votes` tuned together with the model; `main.py` prints the features kept, and the scoreboard and report header record the selection setting; XGBoost tuned with and without selection and compared with `corrected_paired_test()` (see "Week 8") |
 | 9 | Beyond COMPAS (option A: Adult income) | `main.py` takes the config file as an argument (`python main.py config_adult.yaml`); new `config_adult.yaml` with its own data, cleaning rules, features and output folder; fixed the parts that only worked for COMPAS: placeholder tokens were never replaced in text columns read as `str` (pandas 3), COMPAS column names moved from `src/` to the config (`numeric_text_columns`), the week 6 features and the comparison with COMPAS's own score in the fairness report are now switched on in the config (`engineered_features`, `benchmark`); new `predict_new_rows()`: predictions for `data/adult_new.csv` saved to `predictions/`; COMPAS gives exactly the same numbers as before (see "Week 9") |
 | 10 | Missing values + predicting new people | New `_NUMERIC_IMPUTERS` in `src/preprocessing.py`: `numeric_impute_strategy` chooses `median`, `mean`, `knn`, `iterative` (MICE) or `random_forest` (missForest), with their options in `config.yaml`; all imputers now scale the numeric columns first and then impute (the KNN imputer already did); the imputer is printed, saved on the scoreboard and in the report header; four imputers compared with `corrected_paired_test()` (`experiments/imputer_comparison.py`), median kept; `main.py` saves the final pipeline to `output.model_path` with `joblib` (`joblib` in `requirements.txt`, `models/` in `.gitignore`); new `predict.py`: `python predict.py <csv> [output] [--config]` predicts new people with the saved pipeline, one row per input row; `data/compas_new_people.csv`; fixed `clean_dataset()` stopping on files without `decile_score` (see "Week 10") |
+| 11 | Outliers and anomaly scores | New `AnomalyScore` class in `src/preprocessing.py`: an Isolation Forest or a Local Outlier Factor (`novelty=True`, so it also scores new people), fitted on the training rows of each fold, adds an `anomaly_score` column; `build_pipeline()` puts it right after `"prep"`, before feature selection, when the new `anomaly` section of `config.yaml` sets `method` (`none` by default); the method is printed, saved on the scoreboard and in the report header, and the kept features include `anomaly_score` when selected; `predict.py` unchanged (still 20 rows); new `experiments/anomaly_check.py` (reoffending rate of the top 5% most unusual people, and the three runs compared with `corrected_paired_test()`); the score didn't help, `method` stays `none` (see "Week 11") |
 
 ## Environment setup
 
